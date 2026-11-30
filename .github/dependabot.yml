@@ -6,6 +6,13 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # k8s.io/kubernetes and its staging modules are released together
+      # and share go.sum, so separate bumps conflict
+      kubernetes:
+        patterns:
+          - k8s.io/*
+          - sigs.k8s.io/*
 
   # docker/Dockerfile.build is the dev image the Makefile targets run in
   - package-ecosystem: docker
@@ -21,6 +28,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # init, analyze and upload-sarif must run the same version
+      codeql-action:
+        patterns:
+          - github/codeql-action*
 
   # the memory hook is built from this submodule
   - package-ecosystem: gitsubmodule

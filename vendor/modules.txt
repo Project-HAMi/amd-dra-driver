@@ -619,7 +619,7 @@ k8s.io/component-base/metrics/legacyregistry
 k8s.io/component-base/metrics/prometheus/feature
 k8s.io/component-base/metrics/prometheusextension
 k8s.io/component-base/version
-# k8s.io/dynamic-resource-allocation v0.37.2
+# k8s.io/dynamic-resource-allocation v0.37.3
 ## explicit; go 1.26.0
 k8s.io/dynamic-resource-allocation/api/metadata
 k8s.io/dynamic-resource-allocation/api/metadata/install
@@ -661,7 +661,7 @@ k8s.io/kube-openapi/pkg/spec3
 k8s.io/kube-openapi/pkg/util
 k8s.io/kube-openapi/pkg/util/proto
 k8s.io/kube-openapi/pkg/validation/spec
-# k8s.io/kubelet v0.37.2
+# k8s.io/kubelet v0.37.3
 ## explicit; go 1.26.0
 k8s.io/kubelet/pkg/apis/dra-health/v1
 k8s.io/kubelet/pkg/apis/dra-health/v1alpha1

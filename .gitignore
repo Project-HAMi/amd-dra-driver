@@ -14,3 +14,5 @@ cve-unfixable.json
 
 # Build artifacts
 build/
+go.work
+go.work.sum

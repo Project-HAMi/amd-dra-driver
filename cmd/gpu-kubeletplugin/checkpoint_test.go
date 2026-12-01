@@ -17,12 +17,19 @@ limitations under the License.
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	checkpointapi "github.com/Project-HAMi/dra-lib/api/checkpoint/v1"
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
@@ -100,4 +107,96 @@ func TestLegacyCheckpointMigrates(t *testing.T) {
 	again, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, migrated, again)
+}
+
+type countingCheckpointStore struct {
+	checkpointStore
+	writes int
+}
+
+func (c *countingCheckpointStore) Write(cp *checkpointapi.Checkpoint) error {
+	c.writes++
+	return c.checkpointStore.Write(cp)
+}
+
+type failingCheckpointStore struct {
+	checkpointStore
+}
+
+func (failingCheckpointStore) Write(*checkpointapi.Checkpoint) error {
+	return errors.New("injected checkpoint failure")
+}
+
+func newBatchTestState(t *testing.T) (*DeviceState, string) {
+	t.Helper()
+	// Fake GPU device nodes: symlinks to /dev/null are character devices.
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "dri"), 0o755))
+	nodes := []string{"kfd"}
+	for i := range 4 {
+		nodes = append(nodes, fmt.Sprintf("dri/card%d", i), fmt.Sprintf("dri/renderD%d", 128+i))
+	}
+	for _, node := range nodes {
+		require.NoError(t, os.Symlink("/dev/null", filepath.Join(root, node)))
+	}
+	orig := devRoot
+	devRoot = root
+	t.Cleanup(func() { devRoot = orig })
+
+	cdiRoot := t.TempDir()
+	cdi, err := NewCDIHandler(&Config{flags: &Flags{cdiRoot: cdiRoot, nodeName: "node-a"}})
+	require.NoError(t, err)
+	store, err := newCheckpointStore(t.TempDir())
+	require.NoError(t, err)
+	return &DeviceState{
+		cdi:         cdi,
+		checkpoints: store,
+		nodeName:    "node-a",
+		allocatable: AllocatableDevices{"gpu-0-129": {AmdGpu: rx9060xt()}, "gpu-1-130": {AmdGpu: rx9060xt()}},
+	}, cdiRoot
+}
+
+func gpuClaim(uid, device string) *resourceapi.ResourceClaim {
+	return &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: uid, UID: types.UID(uid)},
+		Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{{Request: "gpu", Driver: consts.DriverName, Pool: "node-a", Device: device}},
+		}}},
+	}
+}
+
+func TestKubeletCallWritesCheckpointOnce(t *testing.T) {
+	state, _ := newBatchTestState(t)
+	counter := &countingCheckpointStore{checkpointStore: state.checkpoints}
+	state.checkpoints = counter
+	claims := []*resourceapi.ResourceClaim{gpuClaim("uid-a", "gpu-0-129"), gpuClaim("uid-b", "gpu-1-130")}
+
+	for uid, r := range state.PrepareClaims(claims) {
+		require.NoError(t, r.Err, uid)
+	}
+	assert.Equal(t, 1, counter.writes)
+	cp, err := state.getCheckpoint()
+	require.NoError(t, err)
+	assert.Len(t, cp.PreparedClaims, 2)
+
+	for uid, err := range state.UnprepareClaims([]string{"uid-a", "uid-b"}) {
+		require.NoError(t, err, uid)
+	}
+	assert.Equal(t, 2, counter.writes)
+	cp, err = state.getCheckpoint()
+	require.NoError(t, err)
+	assert.Empty(t, cp.PreparedClaims)
+}
+
+func TestKubeletCallCheckpointFailureRollsBackAllClaims(t *testing.T) {
+	state, cdiRoot := newBatchTestState(t)
+	state.checkpoints = failingCheckpointStore{state.checkpoints}
+	claims := []*resourceapi.ResourceClaim{gpuClaim("uid-a", "gpu-0-129"), gpuClaim("uid-b", "gpu-1-130")}
+
+	for _, r := range state.PrepareClaims(claims) {
+		require.ErrorContains(t, r.Err, "injected checkpoint failure")
+	}
+	entries, err := os.ReadDir(cdiRoot)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "claim CDI specs must be removed")
 }

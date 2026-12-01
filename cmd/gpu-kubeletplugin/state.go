@@ -219,16 +219,87 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 	return state, nil
 }
 
+// PrepareResult is the outcome of preparing one claim.
+type PrepareResult struct {
+	Devices []*drapbv1.Device
+	Err     error
+}
+
+// checkpointBatch collects the checkpoint changes of one kubelet call so they
+// are written once.
+type checkpointBatch struct {
+	checkpoint *CheckpointState
+	// added are the claims newly prepared in this call, with their partition
+	// shares, so they can be rolled back if the write fails.
+	added []preparedInBatch
+	// dirty is set when the checkpoint changed without a newly prepared claim
+	// (an in-flight KMM reload marker).
+	dirty bool
+}
+
+type preparedInBatch struct {
+	claimUID string
+	shares   []PartitionShare
+}
+
 func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) ([]*drapbv1.Device, error) {
+	r := s.PrepareClaims([]*resourceapi.ResourceClaim{claim})[string(claim.UID)]
+	return r.Devices, r.Err
+}
+
+// PrepareClaims prepares the claims of one kubelet call and records them with a
+// single checkpoint write. If that write fails, every claim newly prepared in
+// the call is rolled back and fails.
+func (s *DeviceState) PrepareClaims(claims []*resourceapi.ResourceClaim) map[string]PrepareResult {
 	s.Lock()
 	defer s.Unlock()
 
-	claimUID := string(claim.UID)
-
+	results := make(map[string]PrepareResult, len(claims))
 	checkpoint, err := s.getCheckpoint()
 	if err != nil {
-		return nil, fmt.Errorf("unable to sync from checkpoint: %v", err)
+		for _, claim := range claims {
+			results[string(claim.UID)] = PrepareResult{Err: fmt.Errorf("unable to sync from checkpoint: %v", err)}
+		}
+		return results
 	}
+
+	batch := &checkpointBatch{checkpoint: checkpoint}
+	for _, claim := range claims {
+		devices, err := s.prepareClaim(batch, claim)
+		results[string(claim.UID)] = PrepareResult{Devices: devices, Err: err}
+	}
+	if len(batch.added) == 0 && !batch.dirty {
+		return results
+	}
+
+	if err := s.putCheckpoint(checkpoint); err != nil {
+		if len(batch.added) == 0 {
+			klog.Warningf("failed to checkpoint in-flight KMM reload marker: %v", err)
+		}
+		for _, added := range batch.added {
+			// The CDI spec file was already written for this claim; without deleting it
+			// here, a claim we're about to roll back (and which kubelet will not learn
+			// succeeded) would leave an orphaned spec no Unprepare call is coming to clean up.
+			if delErr := s.cdi.DeleteClaimSpecFile(added.claimUID); delErr != nil {
+				klog.Warningf("failed to delete orphaned CDI spec file for claim %s after checkpoint failure: %v", added.claimUID, delErr)
+			}
+			if s.syntheticPartition && s.partitionState != nil {
+				s.rollbackPartitions(added.claimUID, added.shares)
+			}
+			results[added.claimUID] = PrepareResult{Err: fmt.Errorf("unable to sync to checkpoint: %v", err)}
+		}
+	}
+
+	// Note: memory-mode conflict taints were already published in Phase 1.5,
+	// before the hardware apply, so no re-publish is needed here.
+	return results
+}
+
+// prepareClaim prepares one claim and records it in batch without writing the
+// checkpoint.
+func (s *DeviceState) prepareClaim(batch *checkpointBatch, claim *resourceapi.ResourceClaim) ([]*drapbv1.Device, error) {
+	claimUID := string(claim.UID)
+	checkpoint := batch.checkpoint
 	preparedClaims := checkpoint.PreparedClaims
 
 	if preparedClaims[claimUID] != nil {
@@ -285,9 +356,7 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) ([]*drapbv1.Devi
 				// kubelet re-drives Prepare (which re-enters ApplyPartition to poll).
 				if IsReloadInProgress(err) {
 					s.savePartitionCheckpoint(checkpoint)
-					if cperr := s.putCheckpoint(checkpoint); cperr != nil {
-						klog.Warningf("failed to checkpoint in-flight KMM reload marker: %v", cperr)
-					}
+					batch.dirty = true
 					return nil, fmt.Errorf("partition apply for device %s pending: %w", deviceName, err)
 				}
 				s.rollbackPartitions(claimUID, partitionShares)
@@ -315,22 +384,7 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) ([]*drapbv1.Devi
 
 	// Save partition state to checkpoint if synthetic-partition mode is enabled
 	s.savePartitionCheckpoint(checkpoint)
-
-	if err := s.putCheckpoint(checkpoint); err != nil {
-		// The CDI spec file was already written for this claim; without deleting it
-		// here, a claim we're about to roll back (and which kubelet will not learn
-		// succeeded) would leave an orphaned spec no Unprepare call is coming to clean up.
-		if delErr := s.cdi.DeleteClaimSpecFile(claimUID); delErr != nil {
-			klog.Warningf("failed to delete orphaned CDI spec file for claim %s after checkpoint failure: %v", claimUID, delErr)
-		}
-		if s.syntheticPartition && s.partitionState != nil {
-			s.rollbackPartitions(claimUID, partitionShares)
-		}
-		return nil, fmt.Errorf("unable to sync to checkpoint: %v", err)
-	}
-
-	// Note: memory-mode conflict taints were already published in Phase 1.5 above,
-	// before the hardware apply, so no re-publish is needed here.
+	batch.added = append(batch.added, preparedInBatch{claimUID: claimUID, shares: partitionShares})
 
 	return preparedClaims[claimUID].GetDevices(), nil
 }
@@ -431,13 +485,55 @@ func (s *DeviceState) rollbackPartitions(claimUID string, shares []PartitionShar
 }
 
 func (s *DeviceState) Unprepare(claimUID string) error {
+	return s.UnprepareClaims([]string{claimUID})[claimUID]
+}
+
+// UnprepareClaims unprepares the claims of one kubelet call and records them
+// with a single checkpoint write.
+func (s *DeviceState) UnprepareClaims(claimUIDs []string) map[string]error {
 	s.Lock()
 	defer s.Unlock()
 
+	results := make(map[string]error, len(claimUIDs))
 	checkpoint, err := s.getCheckpoint()
 	if err != nil {
-		return fmt.Errorf("unable to sync from checkpoint: %v", err)
+		for _, claimUID := range claimUIDs {
+			results[claimUID] = fmt.Errorf("unable to sync from checkpoint: %v", err)
+		}
+		return results
 	}
+
+	batch := &checkpointBatch{checkpoint: checkpoint}
+	taintsChanged := false
+	for _, claimUID := range claimUIDs {
+		changed, err := s.unprepareClaim(batch, claimUID)
+		results[claimUID] = err
+		taintsChanged = taintsChanged || changed
+	}
+	if batch.dirty {
+		if err := s.putCheckpoint(checkpoint); err != nil {
+			for _, claimUID := range claimUIDs {
+				if results[claimUID] == nil {
+					results[claimUID] = fmt.Errorf("unable to sync to checkpoint: %v", err)
+				}
+			}
+			return results
+		}
+	}
+
+	// Re-publish resources if taints changed (all allocations released)
+	if taintsChanged && s.driver != nil {
+		if err := s.driver.republishResources(context.TODO()); err != nil {
+			klog.Warningf("Failed to re-publish resources after partition unprepare: %v", err)
+		}
+	}
+	return results
+}
+
+// unprepareClaim unprepares one claim and records it in batch without writing
+// the checkpoint. It reports whether partition taints changed.
+func (s *DeviceState) unprepareClaim(batch *checkpointBatch, claimUID string) (bool, error) {
+	checkpoint := batch.checkpoint
 	preparedClaims := checkpoint.PreparedClaims
 
 	if preparedClaims[claimUID] == nil {
@@ -448,7 +544,7 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 		// deleted while the reload was still converging) would return here and
 		// strand the reservation, taints, and mutex counters permanently.
 		if !s.syntheticPartition || s.partitionState == nil || !s.partitionState.HasReservation(claimUID) {
-			return nil
+			return false, nil
 		}
 		shares := s.partitionState.PartitionSharesFromAssignedSlots(claimUID)
 		changed, err := s.partitionState.ReleaseClaim(claimUID, shares)
@@ -461,10 +557,8 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 			}
 		}
 		s.savePartitionCheckpoint(checkpoint)
-		if err := s.putCheckpoint(checkpoint); err != nil {
-			return fmt.Errorf("unable to sync to checkpoint: %v", err)
-		}
-		return nil
+		batch.dirty = true
+		return false, nil
 	}
 
 	// Track whether taints changed for re-publishing
@@ -502,31 +596,19 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 	}
 
 	if err := s.unprepareDevices(claimUID, preparedClaims[claimUID]); err != nil {
-		return fmt.Errorf("unprepare failed: %v", err)
+		return taintsChanged, fmt.Errorf("unprepare failed: %v", err)
 	}
 
-	err = s.cdi.DeleteClaimSpecFile(claimUID)
-	if err != nil {
-		return fmt.Errorf("unable to delete CDI spec file for claim: %v", err)
+	if err := s.cdi.DeleteClaimSpecFile(claimUID); err != nil {
+		return taintsChanged, fmt.Errorf("unable to delete CDI spec file for claim: %v", err)
 	}
 
 	delete(preparedClaims, claimUID)
 
 	// Save partition state to checkpoint if synthetic-partition mode is enabled
 	s.savePartitionCheckpoint(checkpoint)
-
-	if err := s.putCheckpoint(checkpoint); err != nil {
-		return fmt.Errorf("unable to sync to checkpoint: %v", err)
-	}
-
-	// Re-publish resources if taints changed (all allocations released)
-	if taintsChanged && s.driver != nil {
-		if err := s.driver.republishResources(context.TODO()); err != nil {
-			klog.Warningf("Failed to re-publish resources after partition unprepare: %v", err)
-		}
-	}
-
-	return nil
+	batch.dirty = true
+	return taintsChanged, nil
 }
 
 func (s *DeviceState) prepareDevices(claim *resourceapi.ResourceClaim, prepared PreparedClaims) (PreparedDevices, error) {
@@ -916,11 +998,14 @@ func (s *DeviceState) applyConfig(claimUID string, config *configapi.GpuConfig, 
 	return perDeviceEdits, nil
 }
 
+// devRoot is where the GPU device nodes are looked up; tests point it at fakes.
+var devRoot = "/dev"
+
 // buildDeviceCDIEdits creates CDI container edits for a specific card/renderD pair.
 func (s *DeviceState) buildDeviceCDIEdits(card, renderD int) (*cdispec.ContainerEdits, error) {
-	cardPath := fmt.Sprintf("/dev/dri/card%d", card)
-	renderDPath := fmt.Sprintf("/dev/dri/renderD%d", renderD)
-	kfdPath := "/dev/kfd"
+	cardPath := fmt.Sprintf("%s/dri/card%d", devRoot, card)
+	renderDPath := fmt.Sprintf("%s/dri/renderD%d", devRoot, renderD)
+	kfdPath := devRoot + "/kfd"
 
 	cardMajor, cardMinor, cardDevType, cardPermission, err := getDeviceAttrs(cardPath)
 	if err != nil {

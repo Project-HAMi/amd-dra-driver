@@ -1,5 +1,5 @@
 /*
-Copyright 2015 The Kubernetes Authors.
+Copyright 2026 The HAMi Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,5 +14,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package store hosts a Store interface and its implementations.
-package store
+package v1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+const (
+	Version = "v1"
+	Kind    = "Checkpoint"
+)
+
+// AddToScheme registers the v1 types under group.
+func AddToScheme(scheme *runtime.Scheme, group string) error {
+	gv := schema.GroupVersion{Group: group, Version: Version}
+	scheme.AddKnownTypes(gv, &Checkpoint{})
+	metav1.AddToGroupVersion(scheme, gv)
+	return nil
+}

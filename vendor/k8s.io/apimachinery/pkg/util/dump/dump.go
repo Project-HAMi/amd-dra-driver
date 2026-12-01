@@ -1,5 +1,5 @@
 /*
-Copyright 2015 The Kubernetes Authors.
+Copyright 2021 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,19 +14,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package hash
+package dump
 
 import (
-	"fmt"
-	"hash"
-
 	"k8s.io/utils/dump"
 )
 
-// DeepHashObject writes specified object to hash using the spew library
-// which follows pointers and prints actual values of the nested objects
-// ensuring the hash does not change when a pointer changes.
-func DeepHashObject(hasher hash.Hash, objectToWrite interface{}) {
-	hasher.Reset()
-	fmt.Fprintf(hasher, "%v", dump.ForHash(objectToWrite))
+// Deprecated: Use k8s.io/utils/dump.Pretty instead.
+//
+//go:fix inline
+func Pretty(a interface{}) string {
+	return dump.Pretty(a)
+}
+
+// Deprecated: Use k8s.io/utils/dump.ForHash instead.
+//
+//go:fix inline
+func ForHash(a interface{}) string {
+	return dump.ForHash(a)
+}
+
+// Deprecated: Use k8s.io/utils/dump.OneLine instead.
+//
+//go:fix inline
+func OneLine(a interface{}) string {
+	return dump.OneLine(a)
 }

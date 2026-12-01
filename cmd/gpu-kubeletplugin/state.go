@@ -36,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,7 +55,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	klog "k8s.io/klog/v2"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
@@ -102,7 +102,7 @@ type DeviceState struct {
 	sync.Mutex
 	cdi                  *CDIHandler
 	allocatable          AllocatableDevices
-	checkpointManager    checkpointmanager.CheckpointManager
+	checkpoints          checkpointStore
 	vfioManager          *VfioPciManager
 	claimVfioConversions map[string]*AmdGpuInfo
 	partitionState       *PartitionState
@@ -142,9 +142,9 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		return nil, fmt.Errorf("unable to create CDI spec file for common edits: %v", err)
 	}
 
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+	checkpoints, err := newCheckpointStore(config.DriverPluginPath())
 	if err != nil {
-		return nil, fmt.Errorf("unable to create checkpoint manager: %v", err)
+		return nil, err
 	}
 
 	var vfioMgr *VfioPciManager
@@ -166,7 +166,7 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		cdi:                cdi,
 		allocatable:        allocatable,
 		vfioManager:        vfioMgr,
-		checkpointManager:  checkpointManager,
+		checkpoints:        checkpoints,
 		syntheticPartition: autoPartition,
 		nodeName:           config.flags.nodeName,
 		gpuSharing:         featuregates.Enabled(featuregates.GPUSharing),
@@ -188,40 +188,31 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		state.partitionState = NewPartitionState(gpuPCIAddresses, partitionableGPUs, allocatable, kmmEnabled, recoverer)
 	}
 
-	checkpoints, err := state.checkpointManager.ListCheckpoints()
-	if err != nil {
-		return nil, fmt.Errorf("unable to list checkpoints: %v", err)
+	_, err = os.Stat(filepath.Join(config.DriverPluginPath(), DriverPluginCheckpointFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("unable to stat checkpoint: %v", err)
 	}
 
-	checkpointExists := false
-	for _, c := range checkpoints {
-		if c == DriverPluginCheckpointFile {
-			checkpointExists = true
-			break
+	if err == nil {
+		// Read even without auto-partition so a legacy checkpoint is migrated
+		// and a corrupt one is reported at startup.
+		checkpoint, err := state.getCheckpoint()
+		if err != nil {
+			return nil, fmt.Errorf("unable to read checkpoint: %w", err)
 		}
-	}
-
-	if checkpointExists {
-		// Recover partition state from checkpoint if synthetic-partition is enabled
 		if autoPartition && state.partitionState != nil {
-			checkpoint := newCheckpoint()
-			if err := state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-				klog.Warningf("Failed to read checkpoint for partition state recovery: %v", err)
-			} else {
-				state.partitionState.RecoverFromCheckpoint(
-					checkpoint.V1.ActiveMemoryMode,
-					checkpoint.V1.GPUComputeModes,
-					checkpoint.V1.MemoryReload,
-					checkpoint.V1.PreparedClaims,
-					checkpoint.V1.AssignedSlots,
-				)
-			}
+			state.partitionState.RecoverFromCheckpoint(
+				checkpoint.ActiveMemoryMode,
+				checkpoint.GPUComputeModes,
+				checkpoint.MemoryReload,
+				checkpoint.PreparedClaims,
+				checkpoint.AssignedSlots,
+			)
 		}
 		return state, nil
 	}
 
-	checkpoint := newCheckpoint()
-	if err := state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+	if err := state.putCheckpoint(newCheckpointState()); err != nil {
 		return nil, fmt.Errorf("unable to sync to checkpoint: %v", err)
 	}
 
@@ -234,11 +225,11 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) ([]*drapbv1.Devi
 
 	claimUID := string(claim.UID)
 
-	checkpoint := newCheckpoint()
-	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+	checkpoint, err := s.getCheckpoint()
+	if err != nil {
 		return nil, fmt.Errorf("unable to sync from checkpoint: %v", err)
 	}
-	preparedClaims := checkpoint.V1.PreparedClaims
+	preparedClaims := checkpoint.PreparedClaims
 
 	if preparedClaims[claimUID] != nil {
 		return preparedClaims[claimUID].GetDevices(), nil
@@ -294,7 +285,7 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) ([]*drapbv1.Devi
 				// kubelet re-drives Prepare (which re-enters ApplyPartition to poll).
 				if IsReloadInProgress(err) {
 					s.savePartitionCheckpoint(checkpoint)
-					if cperr := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); cperr != nil {
+					if cperr := s.putCheckpoint(checkpoint); cperr != nil {
 						klog.Warningf("failed to checkpoint in-flight KMM reload marker: %v", cperr)
 					}
 					return nil, fmt.Errorf("partition apply for device %s pending: %w", deviceName, err)
@@ -325,7 +316,7 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) ([]*drapbv1.Devi
 	// Save partition state to checkpoint if synthetic-partition mode is enabled
 	s.savePartitionCheckpoint(checkpoint)
 
-	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+	if err := s.putCheckpoint(checkpoint); err != nil {
 		// The CDI spec file was already written for this claim; without deleting it
 		// here, a claim we're about to roll back (and which kubelet will not learn
 		// succeeded) would leave an orphaned spec no Unprepare call is coming to clean up.
@@ -409,14 +400,14 @@ func uniqueShareDevices(shares []PartitionShare) []string {
 // savePartitionCheckpoint writes the current partition state (active memory mode,
 // per-GPU compute modes, any in-flight KMM reload marker, and the per-share slot
 // assignments) into the checkpoint. No-op when synthetic-partition mode is disabled.
-func (s *DeviceState) savePartitionCheckpoint(checkpoint *Checkpoint) {
+func (s *DeviceState) savePartitionCheckpoint(checkpoint *CheckpointState) {
 	if !s.syntheticPartition || s.partitionState == nil {
 		return
 	}
-	checkpoint.V1.ActiveMemoryMode = s.partitionState.GetActiveMemoryMode()
-	checkpoint.V1.GPUComputeModes = s.partitionState.GetGPUComputeModes()
-	checkpoint.V1.MemoryReload = s.partitionState.GetMemoryReloadMarker()
-	checkpoint.V1.AssignedSlots = s.partitionState.GetAssignedSlots()
+	checkpoint.ActiveMemoryMode = s.partitionState.GetActiveMemoryMode()
+	checkpoint.GPUComputeModes = s.partitionState.GetGPUComputeModes()
+	checkpoint.MemoryReload = s.partitionState.GetMemoryReloadMarker()
+	checkpoint.AssignedSlots = s.partitionState.GetAssignedSlots()
 }
 
 // rollbackPartitions releases the reservation for the given claim (in-memory
@@ -443,11 +434,11 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 	s.Lock()
 	defer s.Unlock()
 
-	checkpoint := newCheckpoint()
-	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+	checkpoint, err := s.getCheckpoint()
+	if err != nil {
 		return fmt.Errorf("unable to sync from checkpoint: %v", err)
 	}
-	preparedClaims := checkpoint.V1.PreparedClaims
+	preparedClaims := checkpoint.PreparedClaims
 
 	if preparedClaims[claimUID] == nil {
 		// A claim can hold a live partition reservation without ever having been
@@ -470,7 +461,7 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 			}
 		}
 		s.savePartitionCheckpoint(checkpoint)
-		if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+		if err := s.putCheckpoint(checkpoint); err != nil {
 			return fmt.Errorf("unable to sync to checkpoint: %v", err)
 		}
 		return nil
@@ -514,7 +505,7 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 		return fmt.Errorf("unprepare failed: %v", err)
 	}
 
-	err := s.cdi.DeleteClaimSpecFile(claimUID)
+	err = s.cdi.DeleteClaimSpecFile(claimUID)
 	if err != nil {
 		return fmt.Errorf("unable to delete CDI spec file for claim: %v", err)
 	}
@@ -524,7 +515,7 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 	// Save partition state to checkpoint if synthetic-partition mode is enabled
 	s.savePartitionCheckpoint(checkpoint)
 
-	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+	if err := s.putCheckpoint(checkpoint); err != nil {
 		return fmt.Errorf("unable to sync to checkpoint: %v", err)
 	}
 

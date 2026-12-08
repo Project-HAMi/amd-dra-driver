@@ -4,6 +4,10 @@ Changes of this repository on top of [ROCm/k8s-gpu-dra-driver](https://github.co
 
 ## Unreleased
 
+### Fixed
+
+- The dmem cap now also works when the node runs in a container (for example k3s in an LXC on Proxmox). There the cgroup root is a delegated subtree with no `dmem.capacity`, so the driver capped memory slices with the vGPU hook only, and a process could drop the cap by removing `LD_AUDIT`. The driver now reads the VRAM regions from `kubepods.slice/dmem.max` when `dmem.capacity` is missing.
+
 ### Changed
 
 - The kubelet plugin writes its checkpoint as a versioned `checkpoint.internal.project-hami.io/v1` `Checkpoint` object (shared with the other HAMi DRA drivers, from `github.com/Project-HAMi/dra-lib`), replaced atomically on every write, and no longer depends on `k8s.io/kubernetes`. A checkpoint in the old format is migrated on startup.

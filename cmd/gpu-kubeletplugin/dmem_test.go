@@ -41,6 +41,19 @@ func TestDmemRegion(t *testing.T) {
 	assert.False(t, ok, "a GPU without a registered region")
 	_, ok = dmemRegion(fakeCgroupRoot(t, "cpuset cpu io memory\n"), "0000:06:00.0")
 	assert.False(t, ok, "no dmem controller")
+
+	// A delegated root (node in an LXC) has no dmem.capacity; its own dmem.max lists the regions.
+	delegated := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(delegated, "cgroup.controllers"), []byte("cpu memory dmem\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(delegated, "dmem.max"), []byte("drm/0000:c7:00.0/vram max\ndrm/0000:83:00.0/vram max\n"), 0o644))
+	region, ok = dmemRegion(delegated, "0000:C7:00.0")
+	assert.True(t, ok)
+	assert.Equal(t, "drm/0000:c7:00.0/vram", region)
+	_, ok = dmemRegion(delegated, "0000:03:00.0")
+	assert.False(t, ok, "a GPU without a region in the delegated root")
+	require.NoError(t, os.Remove(filepath.Join(delegated, "dmem.max")))
+	_, ok = dmemRegion(delegated, "0000:c7:00.0")
+	assert.False(t, ok, "neither dmem.capacity nor dmem.max")
 }
 
 func TestSetPodDmemMax(t *testing.T) {

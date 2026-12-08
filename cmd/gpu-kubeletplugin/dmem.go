@@ -46,12 +46,13 @@ func dmemRegion(root, pciAddr string) (string, bool) {
 	if err != nil || !slices.Contains(strings.Fields(string(controllers)), "dmem") {
 		return "", false
 	}
-	// dmem.capacity exists only in the root cgroup of the host. When the node runs
-	// in a container (for example an LXC on Proxmox), root is a delegated subtree
-	// without that file; the regions are then listed in dmem.max of kubepods.slice.
+	// The host's root cgroup lists every region in dmem.capacity and has no
+	// dmem.max. When the node runs in a container (for example an LXC on
+	// Proxmox), root is a delegated subtree without dmem.capacity; its own
+	// dmem.max lists every region instead.
 	f, err := os.Open(filepath.Join(root, "dmem.capacity"))
 	if err != nil {
-		f, err = os.Open(filepath.Join(root, "kubepods.slice", "dmem.max"))
+		f, err = os.Open(filepath.Join(root, "dmem.max"))
 		if err != nil {
 			return "", false
 		}

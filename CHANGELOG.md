@@ -6,7 +6,7 @@ Changes of this repository on top of [ROCm/k8s-gpu-dra-driver](https://github.co
 
 ### Fixed
 
-- The dmem cap now also works when the node runs in a container (for example k3s in an LXC on Proxmox). There the cgroup root is a delegated subtree with no `dmem.capacity`, so the driver capped memory slices with the vGPU hook only, and a process could drop the cap by removing `LD_AUDIT`. The driver now reads the VRAM regions from `kubepods.slice/dmem.max` when `dmem.capacity` is missing.
+- The dmem cap now also works when the node runs in a container (for example k3s in an LXC on Proxmox). There the cgroup root is a delegated subtree with no `dmem.capacity`, so the driver capped memory slices with the vGPU hook only, and a process could drop the cap by removing `LD_AUDIT`. The driver now reads the VRAM regions from the root's own `dmem.max` when `dmem.capacity` is missing.
 
 ### Changed
 

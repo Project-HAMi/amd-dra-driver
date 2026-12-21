@@ -374,7 +374,9 @@ func (d *SyntheticPartitionDevice) GetDevice() resourceapi.Device {
 		ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 			{
 				CounterSet: mutexCounterSetName(d.GPUIndex),
-				Counters:   mutexCounters(),
+				Counters: map[string]resourceapi.CounterRequirement{
+					mutexCounterName: {Value: resource.NewQuantity(1, resource.DecimalSI)},
+				},
 			},
 		},
 	}
@@ -400,22 +402,18 @@ func mutexCounterSetName(gpuIndex int) string {
 	return fmt.Sprintf("gpu-%d-mutex", gpuIndex)
 }
 
-// mutexCounters returns the counter map for a GPU's partition-mode mutex. The
+// mutexCounterName is the counter behind a GPU's partition-mode mutex. Its
 // capacity of 1 is what makes the modes mutually exclusive: the scheduler can
 // satisfy only one partition device per GPU at a time.
-func mutexCounters() map[string]resourceapi.Counter {
-	return map[string]resourceapi.Counter{
-		"partition-mode": {
-			Value: *resource.NewQuantity(1, resource.DecimalSI),
-		},
-	}
-}
+const mutexCounterName = "partition-mode"
 
 // buildMutexCounterSet returns the CounterSet for a GPU's partition-mode mutex.
 func buildMutexCounterSet(gpuIndex int) resourceapi.CounterSet {
 	return resourceapi.CounterSet{
-		Name:     mutexCounterSetName(gpuIndex),
-		Counters: mutexCounters(),
+		Name: mutexCounterSetName(gpuIndex),
+		Counters: map[string]resourceapi.Counter{
+			mutexCounterName: {Value: *resource.NewQuantity(1, resource.DecimalSI)},
+		},
 	}
 }
 

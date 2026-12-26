@@ -33,8 +33,11 @@ limitations under the License.
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	resourceapi "k8s.io/api/resource/v1"
@@ -1059,79 +1062,57 @@ func TestPartitionState_PartitionSharesFromAssignedSlots(t *testing.T) {
 	}
 }
 
-// TestPartitionState_ReleasePartition_LastAllocationClearsMemoryReload verifies
-// that releasing the last allocation clears any in-flight ps.memoryReload marker
-// so a subsequent claim requesting a different memory mode is not blocked.
-func TestPartitionState_ReleasePartition_LastAllocationClearsMemoryReload(t *testing.T) {
-	ps := newTestPartitionState(map[int]string{0: "0000:19:00.0"}, []int{0}, make(AllocatableDevices))
+// TestPartitionState_ApplyPartition_AfterReleasedReload verifies that a claim
+// waits for the reload a released claim left in flight, then applies its own mode.
+func TestPartitionState_ApplyPartition_AfterReleasedReload(t *testing.T) {
+	// No machine has this GPU index, so AMD SMI fails and the write goes to the fake sysfs.
+	const gpu = 9999
+	for _, tc := range []struct {
+		name, device, current string
+		age                   time.Duration
+		wantInProgress        bool
+		wantMode              string
+	}{
+		{"other mode waits while in flight", "gpu-9999-spx-nps1", "NPS2", 0, true, "NPS2"},
+		{"same mode waits while in flight", "gpu-9999-cpx-nps4", "NPS2", 0, true, "NPS2"},
+		{"other mode staged once converged", "gpu-9999-spx-nps1", "NPS4", 0, false, "NPS1"},
+		{"other mode staged after deadline", "gpu-9999-spx-nps1", "NPS2", 2 * kmmReloadDeadline, false, "NPS1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			memFile := filepath.Join(dir, "current_memory_partition")
+			if err := os.WriteFile(memFile, []byte(tc.current), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// KMM without a recoverer: ApplyPartition stops before any real reload.
+			ps := NewPartitionState(map[int]string{gpu: "../../../.." + dir}, []int{gpu}, make(AllocatableDevices), true, nil)
 
-	claimAShares := testShares("claim-a", "gpu-0-cpx-nps4")
-	if _, err := ps.ReserveClaim("claim-a", claimAShares); err != nil {
-		t.Fatalf("ReserveClaim claim-a: %v", err)
-	}
-	ps.mu.Lock()
-	ps.memoryReload = &MemoryReloadMarker{Mode: consts.MemoryPartitionNPS4, TriggeredAtUnix: 1764460800}
-	ps.mu.Unlock()
+			sharesA := testShares("claim-a", "gpu-9999-cpx-nps4")
+			if _, err := ps.ReserveClaim("claim-a", sharesA); err != nil {
+				t.Fatalf("ReserveClaim claim-a: %v", err)
+			}
+			ps.memoryReload = &MemoryReloadMarker{Mode: consts.MemoryPartitionNPS4, TriggeredAtUnix: time.Now().Add(-tc.age).Unix()}
+			if _, err := ps.ReleaseClaim("claim-a", sharesA); err != nil {
+				t.Fatalf("ReleaseClaim claim-a: %v", err)
+			}
 
-	taintsChanged, err := ps.ReleaseClaim("claim-a", claimAShares)
-	if err != nil {
-		t.Fatalf("ReleaseClaim claim-a: %v", err)
-	}
-	if !taintsChanged {
-		t.Error("expected taintsChanged=true when last allocation is released")
-	}
-	if got := ps.GetActiveMemoryMode(); got != "" {
-		t.Errorf("expected activeMemoryMode cleared, got %q", got)
-	}
-	if got := ps.GetMemoryReloadMarker(); got != nil {
-		t.Errorf("expected memoryReload cleared when totalAllocCount reaches 0, got %+v", got)
-	}
-
-	// A subsequent claim with a different memory mode must be able to reserve
-	// without being blocked by the cancelled nps4 reload marker.
-	claimBShares := testShares("claim-b", "gpu-0-spx-nps1")
-	if _, err := ps.ReserveClaim("claim-b", claimBShares); err != nil {
-		t.Fatalf("ReserveClaim claim-b after cancelled reload: %v", err)
-	}
-}
-
-// TestPartitionState_ReleasePartition_NonLastAllocationKeepsMemoryReload verifies
-// that releasing one claim while another claim still holds an allocation keeps
-// the in-flight ps.memoryReload marker intact until the last allocation is released.
-func TestPartitionState_ReleasePartition_NonLastAllocationKeepsMemoryReload(t *testing.T) {
-	ps := newTestPartitionState(map[int]string{0: "0000:19:00.0"}, []int{0}, make(AllocatableDevices))
-
-	claimAShares := testShares("claim-a", "gpu-0-cpx-nps4")
-	claimBShares := testShares("claim-b", "gpu-0-cpx-nps4")
-	if _, err := ps.ReserveClaim("claim-a", claimAShares); err != nil {
-		t.Fatalf("ReserveClaim claim-a: %v", err)
-	}
-	if _, err := ps.ReserveClaim("claim-b", claimBShares); err != nil {
-		t.Fatalf("ReserveClaim claim-b: %v", err)
-	}
-	ps.mu.Lock()
-	ps.memoryReload = &MemoryReloadMarker{Mode: consts.MemoryPartitionNPS4, TriggeredAtUnix: 1764460800}
-	ps.mu.Unlock()
-
-	taintsChanged, err := ps.ReleaseClaim("claim-a", claimAShares)
-	if err != nil {
-		t.Fatalf("ReleaseClaim claim-a: %v", err)
-	}
-	if taintsChanged {
-		t.Error("expected taintsChanged=false while claim-b is still allocated")
-	}
-	if got := ps.GetMemoryReloadMarker(); got == nil {
-		t.Fatal("expected memoryReload to remain set while claim-b is still allocated")
-	}
-
-	taintsChanged, err = ps.ReleaseClaim("claim-b", claimBShares)
-	if err != nil {
-		t.Fatalf("ReleaseClaim claim-b: %v", err)
-	}
-	if !taintsChanged {
-		t.Error("expected taintsChanged=true when last allocation is released")
-	}
-	if got := ps.GetMemoryReloadMarker(); got != nil {
-		t.Errorf("expected memoryReload cleared after last allocation is released, got %+v", got)
+			if _, err := ps.ReserveClaim("claim-b", testShares("claim-b", tc.device)); err != nil {
+				t.Fatalf("ReserveClaim claim-b: %v", err)
+			}
+			err := ps.ApplyPartition(tc.device)
+			if got := IsReloadInProgress(err); got != tc.wantInProgress {
+				t.Errorf("reload in progress = %v, want %v (err: %v)", got, tc.wantInProgress, err)
+			}
+			if got := ps.GetMemoryReloadMarker() != nil; got != tc.wantInProgress {
+				t.Errorf("marker present = %v, want %v", got, tc.wantInProgress)
+			}
+			mode, err := os.ReadFile(memFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(mode) != tc.wantMode {
+				t.Errorf("memory mode = %q, want %q", mode, tc.wantMode)
+			}
+		})
 	}
 }

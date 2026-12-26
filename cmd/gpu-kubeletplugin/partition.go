@@ -599,11 +599,13 @@ func (ps *PartitionState) ReleasePartition(deviceName, shareKey string) (taintsC
 		klog.Infof("GPU %d has no more allocations, compute mode cleared", gpuIndex)
 	}
 
-	// If no more allocations on the entire node, clear memory mode and remove taints
+	// If no more allocations on the entire node, clear memory mode, any
+	// in-flight reload marker, and remove taints
 	if ps.totalAllocCount == 0 {
 		klog.Infof("No more partition allocations on node, clearing memory mode %q and removing taints",
 			ps.activeMemoryMode)
 		ps.activeMemoryMode = ""
+		ps.memoryReload = nil
 		ps.removeMemoryTaints()
 		taintsChanged = true
 	}

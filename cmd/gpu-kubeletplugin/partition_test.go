@@ -33,8 +33,11 @@ limitations under the License.
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	resourceapi "k8s.io/api/resource/v1"
@@ -1056,5 +1059,60 @@ func TestPartitionState_PartitionSharesFromAssignedSlots(t *testing.T) {
 
 	if got := ps.PartitionSharesFromAssignedSlots("no-such-claim"); got != nil {
 		t.Errorf("expected nil shares for a claim with no assigned slots, got %v", got)
+	}
+}
+
+// TestPartitionState_ApplyPartition_AfterReleasedReload verifies that a claim
+// waits for the reload a released claim left in flight, then applies its own mode.
+func TestPartitionState_ApplyPartition_AfterReleasedReload(t *testing.T) {
+	// No machine has this GPU index, so AMD SMI fails and the write goes to the fake sysfs.
+	const gpu = 9999
+	for _, tc := range []struct {
+		name, device, current string
+		age                   time.Duration
+		wantInProgress        bool
+		wantMode              string
+	}{
+		{"other mode waits while in flight", "gpu-9999-spx-nps1", "NPS2", 0, true, "NPS2"},
+		{"same mode waits while in flight", "gpu-9999-cpx-nps4", "NPS2", 0, true, "NPS2"},
+		{"other mode staged once converged", "gpu-9999-spx-nps1", "NPS4", 0, false, "NPS1"},
+		{"other mode staged after deadline", "gpu-9999-spx-nps1", "NPS2", 2 * kmmReloadDeadline, false, "NPS1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			memFile := filepath.Join(dir, "current_memory_partition")
+			if err := os.WriteFile(memFile, []byte(tc.current), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// KMM without a recoverer: ApplyPartition stops before any real reload.
+			ps := NewPartitionState(map[int]string{gpu: "../../../.." + dir}, []int{gpu}, make(AllocatableDevices), true, nil)
+
+			sharesA := testShares("claim-a", "gpu-9999-cpx-nps4")
+			if _, err := ps.ReserveClaim("claim-a", sharesA); err != nil {
+				t.Fatalf("ReserveClaim claim-a: %v", err)
+			}
+			ps.memoryReload = &MemoryReloadMarker{Mode: consts.MemoryPartitionNPS4, TriggeredAtUnix: time.Now().Add(-tc.age).Unix()}
+			if _, err := ps.ReleaseClaim("claim-a", sharesA); err != nil {
+				t.Fatalf("ReleaseClaim claim-a: %v", err)
+			}
+
+			if _, err := ps.ReserveClaim("claim-b", testShares("claim-b", tc.device)); err != nil {
+				t.Fatalf("ReserveClaim claim-b: %v", err)
+			}
+			err := ps.ApplyPartition(tc.device)
+			if got := IsReloadInProgress(err); got != tc.wantInProgress {
+				t.Errorf("reload in progress = %v, want %v (err: %v)", got, tc.wantInProgress, err)
+			}
+			if got := ps.GetMemoryReloadMarker() != nil; got != tc.wantInProgress {
+				t.Errorf("marker present = %v, want %v", got, tc.wantInProgress)
+			}
+			mode, err := os.ReadFile(memFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(mode) != tc.wantMode {
+				t.Errorf("memory mode = %q, want %q", mode, tc.wantMode)
+			}
+		})
 	}
 }

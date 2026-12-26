@@ -434,8 +434,8 @@ func (ps *PartitionState) ApplyPartition(deviceName string) error {
 		if err := ps.pollMemoryReload(memoryMode); err != nil {
 			return err
 		}
-		// Converged (marker cleared): proceed to the compute partition below.
-	} else if !ps.memoryConvergedLocked(memoryMode) {
+	}
+	if !ps.memoryConvergedLocked(memoryMode) {
 		// Stage the memory mode on every partitionable GPU that is not already
 		// there; it only takes effect after the driver reload.
 		klog.Infof("Setting memory partition mode %q on all partitionable GPUs via libamd_smi", memoryMode)
@@ -514,26 +514,28 @@ func (ps *PartitionState) triggerMemoryReload(memoryMode string) error {
 	return errReloadInProgress
 }
 
-// pollMemoryReload is entered on a retry while a reload marker exists. It reports
+// pollMemoryReload is entered while a reload marker exists. It reports
 // convergence via sysfs, enforces the deadline, and never re-issues hardware
-// writes. Callers must hold ps.mu.
+// writes. The marker can belong to a released claim that wanted another mode:
+// that reload is waited out too, then memoryMode can be staged. Callers must
+// hold ps.mu.
 func (ps *PartitionState) pollMemoryReload(memoryMode string) error {
-	// A marker for a different mode should never happen (node memory mode is
-	// single-writer under the mutex), but fail loudly rather than silently wait.
-	if !strings.EqualFold(ps.memoryReload.Mode, memoryMode) {
-		return fmt.Errorf("a driver reload for memory mode %q is already in progress; cannot apply %q", ps.memoryReload.Mode, memoryMode)
-	}
-	if ps.memoryConvergedLocked(memoryMode) {
-		klog.Infof("Driver reload converged: all GPUs now in memory mode %q", memoryMode)
+	reloadMode := ps.memoryReload.Mode
+	if ps.memoryConvergedLocked(reloadMode) {
+		klog.Infof("Driver reload converged: all GPUs now in memory mode %q", reloadMode)
 		ps.memoryReload = nil
 		return nil
 	}
 	elapsed := time.Since(time.Unix(ps.memoryReload.TriggeredAtUnix, 0))
 	if elapsed > kmmReloadDeadline {
 		ps.memoryReload = nil
+		if !strings.EqualFold(reloadMode, memoryMode) {
+			klog.Warningf("Driver reload for memory mode %q did not converge within %v, continuing with %q", reloadMode, kmmReloadDeadline, memoryMode)
+			return nil
+		}
 		return fmt.Errorf("driver reload for memory mode %q did not converge within %v", memoryMode, kmmReloadDeadline)
 	}
-	klog.Infof("Driver reload for memory mode %q still converging (%v elapsed), waiting for kubelet retry", memoryMode, elapsed.Round(time.Second))
+	klog.Infof("Driver reload for memory mode %q still converging (%v elapsed), waiting for kubelet retry", reloadMode, elapsed.Round(time.Second))
 	return errReloadInProgress
 }
 
@@ -599,7 +601,9 @@ func (ps *PartitionState) ReleasePartition(deviceName, shareKey string) (taintsC
 		klog.Infof("GPU %d has no more allocations, compute mode cleared", gpuIndex)
 	}
 
-	// If no more allocations on the entire node, clear memory mode and remove taints
+	// If no more allocations on the entire node, clear memory mode and remove
+	// taints. An in-flight reload keeps running without the claim, so its marker
+	// stays until pollMemoryReload sees it finish.
 	if ps.totalAllocCount == 0 {
 		klog.Infof("No more partition allocations on node, clearing memory mode %q and removing taints",
 			ps.activeMemoryMode)

@@ -37,6 +37,8 @@ serviceAccount:
   name: ""
 
 kubeletPlugin:
+  # Mount the host DXCore libraries read-only for DXG.
+  dxgEnabled: false
   # Set to true when the amdgpu kernel driver on the node is managed by Kernel
   # Module Management (KMM). This changes how the driver reloads amdgpu after an
   # auto-partition memory-mode change: on a KMM-managed node the amd-smi reload

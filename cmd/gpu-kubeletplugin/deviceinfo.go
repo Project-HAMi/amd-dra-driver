@@ -33,6 +33,7 @@ import (
 
 // AmdGpuInfo represents a full AMD GPU device
 type AmdGpuInfo struct {
+	isDXG            bool
 	UUID             string
 	ProductName      string
 	KFDID            string // KFD-derived PCI address for internal parent-child tracking
@@ -65,6 +66,9 @@ type AmdPartitionInfo struct {
 
 // CanonicalName returns the canonical name for this GPU
 func (d *AmdGpuInfo) CanonicalName() string {
+	if d.isDXG {
+		return dxgName
+	}
 	return fmt.Sprintf("gpu-%v-%v", d.cardIndex, d.renderIndex)
 }
 

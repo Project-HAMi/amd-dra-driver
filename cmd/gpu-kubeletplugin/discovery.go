@@ -378,6 +378,12 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 		klog.Infof("Discovered %d VFIO passthrough devices", vfioIndex)
 	}
 
+	if gpu, err := discoverDXG(); err != nil {
+		klog.Warningf("DXG discovery failed: %v", err)
+	} else if gpu != nil {
+		alldevices[gpu.CanonicalName()] = &AllocatableDevice{AmdGpu: gpu}
+	}
+
 	if enableSyntheticPartition {
 		klog.Infof("Auto-partition mode: discovered %d physical GPUs (%d partitionable), %d virtual partition devices",
 			len(gpuPCIAddresses), len(partitionableGPUs), len(alldevices))
@@ -394,7 +400,7 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 func fillGPUIdentities(allocatable AllocatableDevices) {
 	var addrs []string
 	for _, d := range allocatable {
-		if d.AmdGpu != nil {
+		if d.AmdGpu != nil && !d.AmdGpu.isDXG {
 			addrs = append(addrs, d.AmdGpu.PCIAddress)
 		}
 	}

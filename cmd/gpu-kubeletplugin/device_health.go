@@ -65,7 +65,7 @@ func (s *DeviceState) healthReport(pool string) kubeletplugin.DeviceHealthReport
 	addrs := map[string]string{}
 	for name, dev := range s.allocatable {
 		switch {
-		case dev.AmdGpu != nil:
+		case dev.AmdGpu != nil && !dev.AmdGpu.isDXG:
 			addrs[name] = dev.AmdGpu.PCIAddress
 		case dev.AmdPartition != nil && dev.AmdPartition.Parent != nil:
 			addrs[name] = dev.AmdPartition.Parent.PCIAddress

@@ -616,6 +616,14 @@ func (s *DeviceState) prepareDevices(claim *resourceapi.ResourceClaim, prepared 
 		return nil, fmt.Errorf("claim not yet allocated")
 	}
 
+	// Check the entire claim before grouping allocation results by config.
+	results := claim.Status.Allocation.Devices.Results
+	if len(results) > 1 && slices.ContainsFunc(results, func(r resourceapi.DeviceRequestAllocationResult) bool {
+		return r.Driver == consts.DriverName && r.Device == dxgName
+	}) {
+		return nil, fmt.Errorf("DXG requires a separate GPU claim")
+	}
+
 	// Retrieve the full set of device configs for the driver.
 	configs, err := GetOpaqueDeviceConfigs(
 		configapi.Decoder,
@@ -641,7 +649,7 @@ func (s *DeviceState) prepareDevices(claim *resourceapi.ResourceClaim, prepared 
 	// Look through the configs and figure out which one will be applied to
 	// each device allocation result based on their order of precedence.
 	configResultsMap := make(map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult)
-	for _, result := range claim.Status.Allocation.Devices.Results {
+	for _, result := range results {
 		if result.Driver != consts.DriverName {
 			continue
 		}
@@ -657,7 +665,7 @@ func (s *DeviceState) prepareDevices(claim *resourceapi.ResourceClaim, prepared 
 					continue
 				}
 				if !isVFIO {
-					if allocDev.AmdGpu != nil {
+					if allocDev.AmdGpu != nil && !allocDev.AmdGpu.isDXG {
 						physfn := filepath.Join(amdgpu.PCIDevicePath, allocDev.AmdGpu.PCIAddress, "physfn")
 						_, physfnErr := os.Lstat(physfn)
 						isVF := physfnErr == nil
@@ -964,6 +972,10 @@ func (s *DeviceState) applyConfig(claimUID string, config *configapi.GpuConfig, 
 
 		key := allocationResultKey(claimUID, result)
 
+		if device.AmdGpu != nil && device.AmdGpu.isDXG {
+			perDeviceEdits[key] = &cdiapi.ContainerEdits{ContainerEdits: dxgEdits()}
+			continue
+		}
 		if device.SyntheticPartition != nil {
 			// Synthetic-partition device: discover card/renderD by re-reading sysfs
 			// after GPU has been partitioned by ApplyPartition

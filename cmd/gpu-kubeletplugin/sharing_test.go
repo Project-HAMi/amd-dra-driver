@@ -254,3 +254,36 @@ func TestGPUBrand(t *testing.T) {
 	gpu.ProductName = "AMD_Radeon_RX_9060_XT"
 	assert.Equal(t, "Radeon", *gpu.GetDevice().Attributes["brand"].StringValue)
 }
+
+func TestDXGClaim(t *testing.T) {
+	gpu := &AmdGpuInfo{isDXG: true, ComputeUnits: 8, MemoryBytes: 4 << 30}
+	state := &DeviceState{allocatable: AllocatableDevices{dxgName: {AmdGpu: gpu}}, dmemBackend: true}
+	require.Equal(t, "gpu-dxg", gpu.GetDevice().Name)
+	result := &resourceapi.DeviceRequestAllocationResult{Device: dxgName, ConsumedCapacity: consumed("1Gi", 4)}
+	edits, err := state.applyConfig("claim", nil, []*resourceapi.DeviceRequestAllocationResult{result})
+	require.NoError(t, err)
+	e := edits[allocationResultKey("claim", result)]
+	require.Len(t, e.DeviceNodes, 1)
+	assert.Equal(t, "/dev/dxg", e.DeviceNodes[0].Path)
+	assert.Contains(t, e.Env, "HSA_ENABLE_DXG_DETECTION=1")
+	require.Len(t, e.Mounts, 3)
+	for _, m := range e.Mounts {
+		assert.Contains(t, m.Options, "ro")
+	}
+	dev := &PreparedDevice{Device: drapbv1.Device{DeviceName: dxgName}}
+	require.NoError(t, state.applyGPUSlice(dev, result, nil, nil, nil))
+	require.NotNil(t, dev.slice)
+	assert.True(t, dev.slice.hookOnly)
+	assert.Equal(t, 1024, int(dev.slice.memMiB))
+}
+
+func TestDXGRequiresSeparateClaim(t *testing.T) {
+	claim := &resourceapi.ResourceClaim{}
+	claim.Status.Allocation = &resourceapi.AllocationResult{}
+	claim.Status.Allocation.Devices.Results = []resourceapi.DeviceRequestAllocationResult{
+		{Driver: "gpu.amd.com", Request: "native", Device: "gpu-0-128"},
+		{Driver: "gpu.amd.com", Request: "dxg", Device: dxgName},
+	}
+	_, err := (&DeviceState{}).prepareDevices(claim, nil)
+	require.ErrorContains(t, err, "DXG requires a separate GPU claim")
+}

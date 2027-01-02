@@ -42,6 +42,9 @@ const dmemCgroupRoot = "/sys/fs/cgroup"
 // "drm/0000:06:00.0/vram"), or false when the dmem controller is not active or
 // the GPU driver registered no region for it.
 func dmemRegion(root, pciAddr string) (string, bool) {
+	if pciAddr == "" {
+		return "", false
+	}
 	controllers, err := os.ReadFile(filepath.Join(root, "cgroup.controllers"))
 	if err != nil || !slices.Contains(strings.Fields(string(controllers)), "dmem") {
 		return "", false

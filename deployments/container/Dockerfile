@@ -41,11 +41,18 @@ RUN cd /build/amd-hami-core && make -f Makefile.hip clean all \
 FROM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a as build
 
 WORKDIR /build
+# ROCDXG needs GLIBCXX_3.4.30, newer than UBI 9 provides.
+COPY --from=hook /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /tmp/opt/rocm/lib/
+COPY --from=hook /opt/rocm/include/hsakmt/ /usr/local/include/
+ADD --checksum=sha256:28ded1254811192ebace1f76c0227580184af7b27ab2475fb9728295a702d541 https://github.com/ROCm/librocdxg/releases/download/v1.2.2/rocdxg-roct_1.2.2_amd64.deb /tmp/rocdxg.deb
 COPY . .
 
 ENV CGO_ENABLED=1
 RUN mkdir /artifacts && \
     make PREFIX=/artifacts cmds
+RUN ar p /tmp/rocdxg.deb data.tar.gz | tar -xz -C /tmp ./opt/rocm && \
+    CGO_LDFLAGS="-L/tmp/opt/rocm/lib -Wl,-rpath-link,/tmp/opt/rocm/lib" \
+        go build -ldflags="-s -w" -o /artifacts/dxg-info ./cmd/gpu-kubeletplugin/dxg_query.go
 # The libc check runs on the host as a CDI hook, so it is built static.
 RUN CGO_ENABLED=0 go build -o /artifacts/vgpu-hook-check ./cmd/vgpu-hook-check
 
@@ -76,6 +83,8 @@ COPY --from=build /build/third_party/amd_smi/lib/libamd_smi.so* /usr/lib64/
 COPY --from=build /build/third_party/amd_smi/lib/librocm_sysdeps_*.so* /usr/lib64/
 COPY --from=build /build/third_party/amd_smi/lib/libdrm*.so* /usr/lib64/
 
+COPY --from=build /tmp/opt/rocm/ /opt/rocm-7.2.4/
+COPY --from=build /artifacts/dxg-info /usr/bin/dxg-info
 COPY --from=build /artifacts/gpu-kubeletplugin /usr/bin/gpu-kubeletplugin
 COPY --from=hook /build/amd-hami-core/build-hip/libamvgpu.so /opt/hami/lib/amd/libamvgpu.so
 COPY --from=build /artifacts/vgpu-hook-check /opt/hami/lib/amd/vgpu-hook-check

@@ -39,7 +39,11 @@ spec:
       initContainers:
       - name: driver-init
         image: {{ .Values.kubeletPlugin.containers.init.image | quote }}
+        {{- if .Values.kubeletPlugin.dxgEnabled }}
+        command: ["sh", "-c", "until [ -d /sys/class/misc/dxg ] || ( [ -d /sys/class/kfd ] && [ -d /sys/module/amdgpu/drivers ] ); do sleep 2; done"]
+        {{- else }}
         command: ["sh", "-c", "while [ ! -d /sys/class/kfd ] || [ ! -d /sys/module/amdgpu/drivers/ ]; do echo 'amdgpu driver is not loaded'; sleep 2; done"]
+        {{- end }}
         securityContext:
           {{- toYaml .Values.kubeletPlugin.containers.init.securityContext | nindent 10 }}
         resources:
@@ -103,6 +107,11 @@ spec:
           value: "true"
         {{- end }}
         volumeMounts:
+        {{- if .Values.kubeletPlugin.dxgEnabled }}
+        - name: dxcore
+          mountPath: /opt/dxcore
+          readOnly: true
+        {{- end }}
         - name: plugins-registry
           mountPath: {{ .Values.kubeletPlugin.kubeletRegistrarDirectoryPath | quote }}
         - name: plugins
@@ -131,6 +140,12 @@ spec:
           mountPath: {{ dir .Values.kubeletPlugin.vgpuHookHostPath | quote }}
         {{- end }}
       volumes:
+      {{- if .Values.kubeletPlugin.dxgEnabled }}
+      - name: dxcore
+        hostPath:
+          path: /usr/lib
+          type: Directory
+      {{- end }}
       - name: plugins-registry
         hostPath:
           path: {{ .Values.kubeletPlugin.kubeletRegistrarDirectoryPath | quote }}
